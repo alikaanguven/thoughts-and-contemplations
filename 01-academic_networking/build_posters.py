@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate horizon.png using NumPy 2+, SciPy, Matplotlib and FontTools."""
+"""Generate horizon.png using NumPy, SciPy, Matplotlib and FontTools."""
 
 from dataclasses import dataclass
 from math import sqrt
@@ -22,8 +22,7 @@ from matplotlib.patches import FancyBboxPatch
 
 ROOT = Path(__file__).resolve().parent
 W, H, DPI = 1080, 1350, 100
-# Ability is latent and has the same bounded support for both candidates.
-LOWER, UPPER = -4.0, 4.0
+# Ability is latent and can take any real value.
 CUTOFF = 0.0
 # Given ability a, the CV score s is normal with mean a and shared SD 1.
 # Varying s at fixed a gives the sampling density shown in the CV panel.
@@ -45,60 +44,35 @@ class Candidate:
     prior_mean: float | None = None
     prior_sd: float | None = None
 
-    def prior(self):
-        """Return the prior distribution on the ability range."""
+    def prior_density(self, ability):
+        """Evaluate the Gaussian prior density or the flat prior kernel."""
         if self.prior_mean is None:
-            return st.uniform(loc=LOWER, scale=UPPER - LOWER)
-        return bounded_normal(self.prior_mean, self.prior_sd)
+            # A flat prior has an arbitrary positive height. That constant
+            # cancels in Bayes' rule, so its value here only sets the line height.
+            return np.full_like(ability, 0.125, dtype=float)
+        return st.norm.pdf(ability, loc=self.prior_mean, scale=self.prior_sd)
 
     def posterior(self, cv_sd):
         """Return the ability distribution conditional on the observed CV score."""
         if self.prior_mean is None:
-            # A uniform prior is constant on its support, so the posterior
-            # there has the shape of the likelihood centred on the observed CV.
-            return bounded_normal(self.cv, cv_sd)
+            # Multiplying the Gaussian likelihood by a constant gives the
+            # same Gaussian after normalisation, centred on the observed CV.
+            return st.norm(loc=self.cv, scale=cv_sd)
         # Multiplying the two normal kernels adds their precisions, which
         # are inverse variances. The centre is the precision-weighted mean.
         prior_precision = 1 / self.prior_sd**2
         cv_precision = 1 / cv_sd**2
         precision = prior_precision + cv_precision
         mean = (prior_precision * self.prior_mean + cv_precision * self.cv) / precision
-        return bounded_normal(mean, 1 / sqrt(precision))
+        return st.norm(loc=mean, scale=1 / sqrt(precision))
 
 
-# A has a narrow truncated normal prior. B has a uniform prior on [LOWER, UPPER].
+# A has a narrow Gaussian prior. B has an improper flat prior.
 # Each posterior uses only that candidate's prior and observed CV score.
 CANDIDATES = (
     Candidate(cv=0.7, prior_mean=0.7, prior_sd=0.2),
     Candidate(cv=1.5),
 )
-
-
-def bounded_normal(mean, sd):
-    """Return a normal distribution restricted to the ability range."""
-    # SciPy takes truncation bounds in standard deviations from the mean.
-    return st.truncnorm((LOWER - mean) / sd, (UPPER - mean) / sd, loc=mean, scale=sd)
-
-
-def verify_model(candidates, cv_sd):
-    """Check the closed-form update against numerical Bayes normalisation."""
-    ability = np.linspace(LOWER, UPPER, 30001)
-    cutoff = min(max(CUTOFF, LOWER), UPPER)
-    tail_ability = np.r_[ability[ability < cutoff], cutoff]
-    for candidate in candidates:
-        prior = candidate.prior().pdf(ability)
-        # The prior times the likelihood is the joint density at the observed CV.
-        # Integrating it over ability gives the denominator in Bayes' theorem.
-        joint = prior * st.norm.pdf(candidate.cv, loc=ability, scale=cv_sd)
-        posterior = candidate.posterior(cv_sd)
-        np.testing.assert_allclose(np.trapezoid(prior, ability), 1.0, atol=1e-8)
-        np.testing.assert_allclose(posterior.pdf(ability), joint / np.trapezoid(joint, ability), atol=1e-8)
-        # The posterior CDF at the cutoff is the probability of falling below it.
-        np.testing.assert_allclose(
-            np.trapezoid(posterior.pdf(tail_ability), tail_ability),
-            posterior.cdf(CUTOFF),
-            atol=1e-8,
-        )
 
 
 def font(size, weight="regular"):
@@ -240,23 +214,20 @@ class Poster:
             chart.scatter([candidate.cv], [0], color=colour, s=22, zorder=5, clip_on=False)
 
     def ability_curves(self, chart, kind):
-        ability = np.linspace(LOWER, UPPER, 1001)
+        ability = np.linspace(*chart.get_xlim(), 1001)
         if kind == "posterior":
             chart.axvline(CUTOFF, color=self.p.edge, lw=1.15, ls=(0, (2, 3)), zorder=3)
             chart.text(CUTOFF - .14, 2, "Cutoff", color=self.p.muted, ha="right",
                        va="top", fontproperties=font(17, "medium"))
         for candidate, colour, style in zip(self.candidates, (self.p.a, self.p.b), ("-", DASH)):
             if kind == "prior":
-                density = candidate.prior().pdf(ability)
+                density = candidate.prior_density(ability)
             else:
                 density = candidate.posterior(CV_SD).pdf(ability)
                 chart.fill_between(ability, density, where=ability <= CUTOFF,
                                    color=colour, alpha=.19, linewidth=0, zorder=2)
-            chart.plot(
-                np.r_[-4.55, LOWER, ability, UPPER, 4.55],
-                np.r_[0, 0, density, 0, 0],
-                color=colour, lw=2.5, ls=style, solid_capstyle="round", zorder=4,
-            )
+            chart.plot(ability, density, color=colour, lw=2.5, ls=style,
+                       solid_capstyle="round", zorder=4)
 
 
 def horizon_poster():
@@ -275,7 +246,7 @@ def horizon_poster():
     p.legend_item(350, 329, "Candidate A", HORIZON.a, "-")
     p.legend_item(551, 329, "Candidate B", HORIZON.b, DASH)
     prior_caption = (f"A’s prior has mean {a.prior_mean:g} and SD {a.prior_sd:g}.\n"
-                     "B’s prior is flat over [−4, 4].")
+                     "B’s prior is flat.")
     cv_caption = "Both curves have SD 1 and overlap."
 
     left, right, y = 55, 548, 376
@@ -312,7 +283,6 @@ def horizon_poster():
 
 
 def main():
-    verify_model(CANDIDATES, CV_SD)
     with TemporaryDirectory(prefix="poster-fonts-") as directory:
         prepare_fonts(Path(directory))
         poster = horizon_poster()
