@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Generate the academic networking poster as horizon.png."""
+"""Generate horizon.png using NumPy 2+, SciPy, Matplotlib and FontTools."""
 
 from dataclasses import dataclass
-from math import erfc, pi, sqrt
+from math import sqrt
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -17,6 +17,7 @@ from fontTools.ttLib import TTFont
 from fontTools.varLib.instancer import instantiateVariableFont
 from matplotlib.font_manager import FontProperties, findSystemFonts
 from matplotlib.patches import FancyBboxPatch
+from scipy.stats import norm, truncnorm, uniform
 
 
 ROOT = Path(__file__).resolve().parent
@@ -44,31 +45,25 @@ class Candidate:
     prior_mean: float | None = None
     prior_sd: float | None = None
 
-    def prior(self, ability):
-        """Return the prior density, with zero density outside the ability range."""
-        ability = np.asarray(ability)
+    def prior(self):
+        """Return the prior distribution on the ability range."""
         if self.prior_mean is None:
-            return np.where((LOWER <= ability) & (ability <= UPPER), 1 / (UPPER - LOWER), 0.0)
-        return truncated_normal(ability, self.prior_mean, self.prior_sd)
+            return uniform(loc=LOWER, scale=UPPER - LOWER)
+        return bounded_normal(self.prior_mean, self.prior_sd)
 
-    def posterior_parameters(self, cv_sd):
-        """Return the centre and scale of the normal kernel before truncation."""
+    def posterior(self, cv_sd):
+        """Return the ability distribution conditional on the observed CV score."""
         if self.prior_mean is None:
             # A uniform prior is constant on its support, so the posterior
             # there has the shape of the likelihood centred on the observed CV.
-            return self.cv, cv_sd
+            return bounded_normal(self.cv, cv_sd)
         # Multiplying the two normal kernels adds their precisions, which
         # are inverse variances. The centre is the precision-weighted mean.
-        precision = 1 / self.prior_sd**2 + 1 / cv_sd**2
-        mean = (self.prior_mean / self.prior_sd**2 + self.cv / cv_sd**2) / precision
-        return mean, 1 / sqrt(precision)
-
-    def below_cutoff(self, cv_sd):
-        """Integrate the posterior from the lower ability bound to the cutoff."""
-        mean, sd = self.posterior_parameters(cv_sd)
-        # Divide by the total normal mass on the support to account for truncation.
-        upper = min(max(CUTOFF, LOWER), UPPER)
-        return normal_mass(LOWER, upper, mean, sd) / normal_mass(LOWER, UPPER, mean, sd)
+        prior_precision = 1 / self.prior_sd**2
+        cv_precision = 1 / cv_sd**2
+        precision = prior_precision + cv_precision
+        mean = (prior_precision * self.prior_mean + cv_precision * self.cv) / precision
+        return bounded_normal(mean, 1 / sqrt(precision))
 
 
 # A has a narrow truncated normal prior. B has a uniform prior on [LOWER, UPPER].
@@ -79,26 +74,10 @@ CANDIDATES = (
 )
 
 
-def normal_pdf(x, mean, sd):
-    return np.exp(-0.5 * ((x - mean) / sd)**2) / (sd * sqrt(2 * pi))
-
-
-def normal_mass(low, high, mean, sd):
-    """Return normal probability mass between two bounds."""
-    z_low = (low - mean) / (sd * sqrt(2))
-    z_high = (high - mean) / (sd * sqrt(2))
-    # Use survival probabilities in the right tail and CDF values otherwise.
-    # This avoids subtracting two values close to one in either tail.
-    if z_low >= 0:
-        return (erfc(z_low) - erfc(z_high)) / 2
-    return (erfc(-z_high) - erfc(-z_low)) / 2
-
-
-def truncated_normal(x, mean, sd):
-    """Restrict the normal density to the ability range and renormalise it."""
-    x = np.asarray(x)
-    density = normal_pdf(x, mean, sd) / normal_mass(LOWER, UPPER, mean, sd)
-    return np.where((LOWER <= x) & (x <= UPPER), density, 0.0)
+def bounded_normal(mean, sd):
+    """Return a normal distribution restricted to the ability range."""
+    # SciPy takes truncation bounds in standard deviations from the mean.
+    return truncnorm((LOWER - mean) / sd, (UPPER - mean) / sd, loc=mean, scale=sd)
 
 
 def verify_model(candidates, cv_sd):
@@ -107,17 +86,17 @@ def verify_model(candidates, cv_sd):
     cutoff = min(max(CUTOFF, LOWER), UPPER)
     tail_ability = np.r_[ability[ability < cutoff], cutoff]
     for candidate in candidates:
-        prior = candidate.prior(ability)
+        prior = candidate.prior().pdf(ability)
         # The prior times the likelihood is the joint density at the observed CV.
         # Integrating it over ability gives the denominator in Bayes' theorem.
-        joint = prior * normal_pdf(candidate.cv, ability, cv_sd)
-        parameters = candidate.posterior_parameters(cv_sd)
-        posterior = truncated_normal(ability, *parameters)
+        joint = prior * norm.pdf(candidate.cv, loc=ability, scale=cv_sd)
+        posterior = candidate.posterior(cv_sd)
         np.testing.assert_allclose(np.trapezoid(prior, ability), 1.0, atol=1e-8)
-        np.testing.assert_allclose(posterior, joint / np.trapezoid(joint, ability), atol=1e-8)
+        np.testing.assert_allclose(posterior.pdf(ability), joint / np.trapezoid(joint, ability), atol=1e-8)
+        # The posterior CDF at the cutoff is the probability of falling below it.
         np.testing.assert_allclose(
-            np.trapezoid(truncated_normal(tail_ability, *parameters), tail_ability),
-            candidate.below_cutoff(cv_sd),
+            np.trapezoid(posterior.pdf(tail_ability), tail_ability),
+            posterior.cdf(CUTOFF),
             atol=1e-8,
         )
 
@@ -243,9 +222,9 @@ class Poster:
 
     def cv_curves(self, chart):
         score = np.linspace(-4.55, 4.55, 1001)
-        label_height = normal_pdf(0, 0, CV_SD) + .02
+        label_height = norm.pdf(0, scale=CV_SD) + .02
         abilities = [candidate.cv for candidate in self.candidates]
-        densities = [normal_pdf(score, ability, CV_SD) for ability in abilities]
+        densities = [norm.pdf(score, loc=ability, scale=CV_SD) for ability in abilities]
         overlap = np.minimum(*densities)
         chart.fill_between(score, overlap, color=self.p.condition2, alpha=.17, linewidth=0)
         for ability, density, colour, offset, align in zip(
@@ -268,9 +247,9 @@ class Poster:
                        va="top", fontproperties=font(17, "medium"))
         for candidate, colour, style in zip(self.candidates, (self.p.a, self.p.b), ("-", DASH)):
             if kind == "prior":
-                density = candidate.prior(ability)
+                density = candidate.prior().pdf(ability)
             else:
-                density = truncated_normal(ability, *candidate.posterior_parameters(CV_SD))
+                density = candidate.posterior(CV_SD).pdf(ability)
                 chart.fill_between(ability, density, where=ability <= CUTOFF,
                                    color=colour, alpha=.19, linewidth=0, zorder=2)
             chart.plot(
@@ -318,12 +297,12 @@ def horizon_poster():
     p.line(676, 805, 676, 1075, "#62566F", .8)
     p.text(705, 812, "Chance of falling below\nthe ability cutoff", 24, HORIZON.muted, "medium")
     risk_a = np.format_float_positional(
-        100 * a.below_cutoff(CV_SD), precision=3, unique=False, fractional=False, trim="-",
+        100 * a.posterior(CV_SD).cdf(CUTOFF), precision=3, unique=False, fractional=False, trim="-",
     )
     p.text(705, 882, "Candidate A", 21, HORIZON.muted, "medium")
     p.text(702, 912, f"{risk_a}%", 44, HORIZON.a, "bold")
     p.text(705, 979, "Candidate B", 21, HORIZON.muted, "medium")
-    p.text(702, 1009, f"{b.below_cutoff(CV_SD):.2%}", 44, HORIZON.b, "bold")
+    p.text(702, 1009, f"{b.posterior(CV_SD).cdf(CUTOFF):.2%}", 44, HORIZON.b, "bold")
     p.text(84, 1054, THEORY, 23, HORIZON.muted)
 
     p.text(57, 1153, "During your PhD", 23, HORIZON.muted, "medium")
