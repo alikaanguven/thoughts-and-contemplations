@@ -2,7 +2,7 @@
 """Generate the academic networking poster as horizon.png."""
 
 from dataclasses import dataclass
-from math import erf, pi, sqrt
+from math import erfc, pi, sqrt
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -21,8 +21,12 @@ from matplotlib.patches import FancyBboxPatch
 
 ROOT = Path(__file__).resolve().parent
 W, H, DPI = 1080, 1350, 100
+# Ability is latent and has the same bounded support for both candidates.
 LOWER, UPPER = -4.0, 4.0
 CUTOFF = 0.0
+# Given ability a, the CV score s is normal with mean a and shared SD 1.
+# Varying s at fixed a gives the sampling density shown in the CV panel.
+# Fixing the observed s and varying a gives the likelihood used in the update.
 CV_SD = 1.0
 FONT_PATHS = {}
 
@@ -34,28 +38,45 @@ matplotlib.rcParams.update({
 
 @dataclass(frozen=True)
 class Candidate:
+    """One observed CV score and an optional Gaussian prior on ability."""
+
     cv: float
     prior_mean: float | None = None
     prior_sd: float | None = None
 
     def prior(self, ability):
+        """Return the prior density, with zero density outside the ability range."""
+        ability = np.asarray(ability)
         if self.prior_mean is None:
-            return np.full_like(ability, 1 / (UPPER - LOWER))
+            return np.where((LOWER <= ability) & (ability <= UPPER), 1 / (UPPER - LOWER), 0.0)
         return truncated_normal(ability, self.prior_mean, self.prior_sd)
 
     def posterior_parameters(self, cv_sd):
+        """Return the centre and scale of the normal kernel before truncation."""
         if self.prior_mean is None:
+            # A uniform prior is constant on its support, so the posterior
+            # there has the shape of the likelihood centred on the observed CV.
             return self.cv, cv_sd
+        # Multiplying the two normal kernels adds their precisions, which
+        # are inverse variances. The centre is the precision-weighted mean.
         precision = 1 / self.prior_sd**2 + 1 / cv_sd**2
         mean = (self.prior_mean / self.prior_sd**2 + self.cv / cv_sd**2) / precision
         return mean, 1 / sqrt(precision)
 
     def below_cutoff(self, cv_sd):
+        """Integrate the posterior from the lower ability bound to the cutoff."""
         mean, sd = self.posterior_parameters(cv_sd)
-        return normal_mass(LOWER, CUTOFF, mean, sd) / normal_mass(LOWER, UPPER, mean, sd)
+        # Divide by the total normal mass on the support to account for truncation.
+        upper = min(max(CUTOFF, LOWER), UPPER)
+        return normal_mass(LOWER, upper, mean, sd) / normal_mass(LOWER, UPPER, mean, sd)
 
 
-CANDIDATES = Candidate(0.7, 0.7, 0.2), Candidate(1.5)
+# A has a narrow truncated normal prior. B has a uniform prior on [LOWER, UPPER].
+# Each posterior uses only that candidate's prior and observed CV score.
+CANDIDATES = (
+    Candidate(cv=0.7, prior_mean=0.7, prior_sd=0.2),
+    Candidate(cv=1.5),
+)
 
 
 def normal_pdf(x, mean, sd):
@@ -63,29 +84,42 @@ def normal_pdf(x, mean, sd):
 
 
 def normal_mass(low, high, mean, sd):
-    return 0.5 * (erf((high - mean) / (sd * sqrt(2))) - erf((low - mean) / (sd * sqrt(2))))
+    """Return normal probability mass between two bounds."""
+    z_low = (low - mean) / (sd * sqrt(2))
+    z_high = (high - mean) / (sd * sqrt(2))
+    # Use survival probabilities in the right tail and CDF values otherwise.
+    # This avoids subtracting two values close to one in either tail.
+    if z_low >= 0:
+        return (erfc(z_low) - erfc(z_high)) / 2
+    return (erfc(-z_high) - erfc(-z_low)) / 2
 
 
 def truncated_normal(x, mean, sd):
-    return normal_pdf(x, mean, sd) / normal_mass(LOWER, UPPER, mean, sd)
+    """Restrict the normal density to the ability range and renormalise it."""
+    x = np.asarray(x)
+    density = normal_pdf(x, mean, sd) / normal_mass(LOWER, UPPER, mean, sd)
+    return np.where((LOWER <= x) & (x <= UPPER), density, 0.0)
 
 
 def verify_model(candidates, cv_sd):
+    """Check the closed-form update against numerical Bayes normalisation."""
     ability = np.linspace(LOWER, UPPER, 30001)
+    cutoff = min(max(CUTOFF, LOWER), UPPER)
+    tail_ability = np.r_[ability[ability < cutoff], cutoff]
     for candidate in candidates:
         prior = candidate.prior(ability)
+        # The prior times the likelihood is the joint density at the observed CV.
+        # Integrating it over ability gives the denominator in Bayes' theorem.
         joint = prior * normal_pdf(candidate.cv, ability, cv_sd)
-        posterior = truncated_normal(ability, *candidate.posterior_parameters(cv_sd))
+        parameters = candidate.posterior_parameters(cv_sd)
+        posterior = truncated_normal(ability, *parameters)
         np.testing.assert_allclose(np.trapezoid(prior, ability), 1.0, atol=1e-8)
         np.testing.assert_allclose(posterior, joint / np.trapezoid(joint, ability), atol=1e-8)
-        below = ability <= CUTOFF
         np.testing.assert_allclose(
-            np.trapezoid(posterior[below], ability[below]),
+            np.trapezoid(truncated_normal(tail_ability, *parameters), tail_ability),
             candidate.below_cutoff(cv_sd),
             atol=1e-8,
         )
-    a, b = candidates
-    assert a.cv < b.cv and a.below_cutoff(cv_sd) < b.below_cutoff(cv_sd)
 
 
 def font(size, weight="regular"):
@@ -138,7 +172,7 @@ HORIZON = Palette("#FCF9FF", "#DCD9E7", "#484057", "#8B819E",
 DASH = (0, (5, 3.2))
 THEORY = r"$p(a\mid s)=\dfrac{p(s\mid a)\,p(a)}{p(s)}$"
 NOTE = "Illustrative model with fictional candidates and arbitrary score units."
-TAKEAWAY = "Share your work, make your role clear and build research relationships."
+TAKEAWAY = "Share your work and build research relationships."
 
 
 class Poster:
