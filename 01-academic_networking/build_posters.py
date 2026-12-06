@@ -13,11 +13,11 @@ matplotlib.use("Agg")
 import matplotlib.colors as mcolors
 import matplotlib.pyplot as plt
 import numpy as np
+import scipy.stats as st
 from fontTools.ttLib import TTFont
 from fontTools.varLib.instancer import instantiateVariableFont
 from matplotlib.font_manager import FontProperties, findSystemFonts
 from matplotlib.patches import FancyBboxPatch
-from scipy.stats import norm, truncnorm, uniform
 
 
 ROOT = Path(__file__).resolve().parent
@@ -48,7 +48,7 @@ class Candidate:
     def prior(self):
         """Return the prior distribution on the ability range."""
         if self.prior_mean is None:
-            return uniform(loc=LOWER, scale=UPPER - LOWER)
+            return st.uniform(loc=LOWER, scale=UPPER - LOWER)
         return bounded_normal(self.prior_mean, self.prior_sd)
 
     def posterior(self, cv_sd):
@@ -77,7 +77,7 @@ CANDIDATES = (
 def bounded_normal(mean, sd):
     """Return a normal distribution restricted to the ability range."""
     # SciPy takes truncation bounds in standard deviations from the mean.
-    return truncnorm((LOWER - mean) / sd, (UPPER - mean) / sd, loc=mean, scale=sd)
+    return st.truncnorm((LOWER - mean) / sd, (UPPER - mean) / sd, loc=mean, scale=sd)
 
 
 def verify_model(candidates, cv_sd):
@@ -89,7 +89,7 @@ def verify_model(candidates, cv_sd):
         prior = candidate.prior().pdf(ability)
         # The prior times the likelihood is the joint density at the observed CV.
         # Integrating it over ability gives the denominator in Bayes' theorem.
-        joint = prior * norm.pdf(candidate.cv, loc=ability, scale=cv_sd)
+        joint = prior * st.norm.pdf(candidate.cv, loc=ability, scale=cv_sd)
         posterior = candidate.posterior(cv_sd)
         np.testing.assert_allclose(np.trapezoid(prior, ability), 1.0, atol=1e-8)
         np.testing.assert_allclose(posterior.pdf(ability), joint / np.trapezoid(joint, ability), atol=1e-8)
@@ -222,9 +222,9 @@ class Poster:
 
     def cv_curves(self, chart):
         score = np.linspace(-4.55, 4.55, 1001)
-        label_height = norm.pdf(0, scale=CV_SD) + .02
+        label_height = st.norm.pdf(0, scale=CV_SD) + .02
         abilities = [candidate.cv for candidate in self.candidates]
-        densities = [norm.pdf(score, loc=ability, scale=CV_SD) for ability in abilities]
+        densities = [st.norm.pdf(score, loc=ability, scale=CV_SD) for ability in abilities]
         overlap = np.minimum(*densities)
         chart.fill_between(score, overlap, color=self.p.condition2, alpha=.17, linewidth=0)
         for ability, density, colour, offset, align in zip(
