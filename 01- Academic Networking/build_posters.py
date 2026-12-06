@@ -17,7 +17,7 @@ import numpy as np
 from fontTools.ttLib import TTFont
 from fontTools.varLib.instancer import instantiateVariableFont
 from matplotlib.backends.backend_pdf import PdfPages
-from matplotlib.font_manager import FontProperties
+from matplotlib.font_manager import FontProperties, findSystemFonts
 from matplotlib.patches import FancyBboxPatch
 from PIL import Image, ImageDraw, ImageFont
 
@@ -101,13 +101,16 @@ def font(size, weight="regular"):
     return FontProperties(
         family="DejaVu Sans",
         weight="bold" if weight in ("semibold", "bold", "heavy") else "normal",
-        size=size * 72 / DPI,
+        size=size * .86 * 72 / DPI,
     )
 
 
 def prepare_fonts(directory):
-    source = Path("/Library/Fonts/SF-Pro.ttf")
-    if not source.exists():
+    source = next(
+        (path for path in sorted(findSystemFonts()) if Path(path).name == "SF-Pro.ttf"),
+        None,
+    )
+    if source is None:
         return
     with TTFont(source, recalcTimestamp=False) as variable_font:
         names = variable_font["name"]
